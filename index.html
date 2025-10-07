@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Campaign Merge — Erick & Carlos (sin servidor)</title>
+  <meta name="description" content="Juego de fusión con registro @harknessinstitute.com, ranking y desempate por tiempo." />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- React 18 UMD (funciona abriendo el archivo con doble clic, sin server) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <style>
+    html, body { height: 100%; }
+    body { background: #0f172a; }
+    kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    /* Animaciones simples sin librerías */
+    .tile-in { animation: tileIn .25s cubic-bezier(.2,.8,.2,1); }
+    @keyframes tileIn { from { transform: scale(.7); opacity: 0 } to { transform: scale(1); opacity: 1 } }
+    .bar { transition: width .6s ease; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script>
+    const { useEffect, useMemo, useRef, useState } = React;
+
+    // ===================== UI PRIMITIVES =====================
+    const UIButton = ({ children, variant = "primary", className = "", ...props }) =>
+      React.createElement("button", {
+        className:
+          "px-3 py-2 rounded-xl font-semibold shadow-sm transition active:scale-[.98] " +
+          (variant === "secondary"
+            ? "bg-slate-700 border border-slate-600 hover:bg-slate-600 text-slate-100 "
+            : "bg-emerald-500 hover:bg-emerald-600 text-white ") +
+          className,
+        ...props
+      }, children);
+
+    const UICard = ({ children, className = "" }) =>
+      React.createElement("div", { className: "rounded-2xl border " + className }, children);
+    const UICardContent = ({ children, className = "" }) =>
+      React.createElement("div", { className: "p-3 " + className }, children);
+
+    const UndoIcon   = (props) => React.createElement("svg",{viewBox:"0 0 24 24",width:"1em",height:"1em",fill:"none",stroke:"currentColor",strokeWidth:"2",strokeLinecap:"round",strokeLinejoin:"round",...props},
+      React.createElement("path",{d:"M9 14L4 9l5-5"}), React.createElement("path",{d:"M20 20a8 8 0 0 0-11-11L4 9"}));
+    const RotateIcon = (props) => React.createElement("svg",{viewBox:"0 0 24 24",width:"1em",height:"1em",fill:"none",stroke:"currentColor",strokeWidth:"2",strokeLinecap:"round",strokeLinejoin:"round",...props},
+      React.createElement("polyline",{points:"1 4 1 10 7 10"}), React.createElement("path",{d:"M3.51 15a9 9 0 1 0 2.13-9.36L1 10"}));
+    const TrophyIcon = (props) => React.createElement("svg",{viewBox:"0 0 24 24",width:"1em",height:"1em",fill:"none",stroke:"currentColor",strokeWidth:"2",strokeLinecap:"round",strokeLinejoin:"round",...props},
+      React.createElement("path",{d:"M8 21h8"}), React.createElement("path",{d:"M12 17c3.31 0 6-2.69 6-6V3H6v8c0 3.31 2.69 6 6 6Z"}),
+      React.createElement("path",{d:"M18 6h3v1a5 5 0 0 1-5 5"}), React.createElement("path",{d:"M6 6H3v1a5 5 0 0 0 5 5"}));
+
+    // ===================== Configuración del juego =====================
+    const GRID_SIZE = 4;
+    const INITIAL_TILES = 2;
+    const PROB_LVL2 = 0.03;   // más difícil
+    const WIN_LEVEL = 9;      // Presidente
+
+    const TILE_STYLES = {
+      1: "bg-amber-100 text-amber-900",
+      2: "bg-amber-200 text-amber-900",
+      3: "bg-yellow-300 text-yellow-900",
+      4: "bg-lime-300 text-lime-900",
+      5: "bg-emerald-400 text-emerald-950",
+      6: "bg-sky-400 text-sky-950",
+      7: "bg-violet-500 text-white shadow-lg shadow-violet-500/40",
+      8: "bg-fuchsia-500 text-white shadow-lg shadow-fuchsia-500/40",
+      9: "bg-rose-600 text-white shadow-lg shadow-rose-600/50",
+    };
+
+    const LEVEL_META = {
+      1: { name: "Idea", emoji: "💡", points: 10 },
+      2: { name: "Propuesta", emoji: "📝", points: 20 },
+      3: { name: "Evento", emoji: "🎉", points: 40 },
+      4: { name: "Equipo", emoji: "🧑‍🤝‍🧑", points: 80 },
+      5: { name: "Programa", emoji: "🧩", points: 160 },
+      6: { name: "Política", emoji: "🏛️", points: 320 },
+      7: { name: "Proyecto emblema", emoji: "🌟", points: 480 },
+      8: { name: "Mandato", emoji: "👑", points: 640 },
+      9: { name: "Presidente", emoji: "🗳️", points: 960 },
+    };
+
+    // === Propuestas (solo estas) ===
+    const PROPOSALS = [
+      "Consejo Estudiantil",
+      "Portal público y enlaces adicionales",
+      "Eventos para recaudar fondos",
+      "Continuidad con el viaje a la FIL",
+      "Student Day",
+      "Taco Tuesday",
+      "Quack Quest",
+      "Prom",
+      "Cápsula del Tiempo Anual",
+      "Despedida a Seniors",
+      "Sorpresa del Día del Niño",
+      "Vida Estudiantil",
+    ];
+
+    const LEVEL_SNIPPETS = { 1: PROPOSALS, 2: PROPOSALS, 3: PROPOSALS, 4: PROPOSALS, 5: PROPOSALS, 6: PROPOSALS, 7: PROPOSALS, 8: PROPOSALS, 9: PROPOSALS };
+
+    // ===================== Utilidades =====================
+    let GLOBAL_ID = 1;
+    const makeId = () => GLOBAL_ID++;
+    const emptyGrid = () => Array.from({ length: GRID_SIZE }, () => Array(GRID_SIZE).fill(null));
+    const cloneGrid = (g) => g.map(row => row.map(cell => (cell ? { ...cell } : null)));
+
+    function randomEmptyCell(grid) {
+      const empties = [];
+      for (let r = 0; r < GRID_SIZE; r++) for (let c = 0; c < GRID_SIZE; c++) if (!grid[r][c]) empties.push([r, c]);
+      if (!empties.length) return null;
+      return empties[Math.floor(Math.random() * empties.length)];
+    }
+
+    function addRandomTile(grid) {
+      const spot = randomEmptyCell(grid);
+      if (!spot) return false;
+      const [r, c] = spot;
+      const level = Math.random() < PROB_LVL2 ? 2 : 1;
+      grid[r][c] = { id: makeId(), level, justMerged: false };
+      return true;
+    }
+
+    function canMove(grid) {
+      for (let r = 0; r < GRID_SIZE; r++) for (let c = 0; c < GRID_SIZE; c++) if (!grid[r][c]) return true;
+      for (let r = 0; r < GRID_SIZE; r++) for (let c = 0; c < GRID_SIZE; c++) {
+        const cur = grid[r][c];
+        if (!cur) continue;
+        if (r + 1 < GRID_SIZE && grid[r + 1][c]?.level === cur.level) return true;
+        if (c + 1 < GRID_SIZE && grid[r][c + 1]?.level === cur.level) return true;
+      }
+      return false;
+    }
+
+    function rotateGrid(grid) {
+      const res = emptyGrid();
+      for (let r = 0; r < GRID_SIZE; r++) for (let c = 0; c < GRID_SIZE; c++) res[c][GRID_SIZE - 1 - r] = grid[r][c];
+      return res;
+    }
+
+    function moveLeft(grid) {
+      let moved = false; let gained = 0;
+      const newGrid = grid.map(row => {
+        const tiles = row.filter(Boolean); tiles.forEach(t => (t.justMerged = false));
+        const merged = [];
+        for (let i = 0; i < tiles.length; i++) {
+          const a = tiles[i];
+          if (i + 1 < tiles.length && tiles[i + 1].level === a.level) {
+            const level = a.level + 1;
+            merged.push({ id: makeId(), level, justMerged: true });
+            gained += LEVEL_META[level]?.points ?? 0;
+            i++; moved = true;
+          } else {
+            merged.push(a);
+          }
+        }
+        while (merged.length < GRID_SIZE) merged.push(null);
+        for (let c = 0; c < GRID_SIZE; c++) if (row[c]?.id !== merged[c]?.id) moved = true;
+        return merged;
+      });
+      return { newGrid, moved, gained };
+    }
+    function moveRight(grid) { const reversed = grid.map(r => [...r].reverse()); const { newGrid, moved, gained } = moveLeft(reversed); return { newGrid: newGrid.map(r => [...r].reverse()), moved, gained }; }
+    function moveUp(grid)    { let g = rotateGrid(grid); g = rotateGrid(g); g = rotateGrid(g); const { newGrid, moved, gained } = moveLeft(g); const back = rotateGrid(newGrid); return { newGrid: back, moved, gained }; }
+    function moveDown(grid)  { const once = rotateGrid(grid); const { newGrid, moved, gained } = moveLeft(once); let back = rotateGrid(newGrid); back = rotateGrid(back); back = rotateGrid(back); return { newGrid: back, moved, gained }; }
+
+    function useSwipe(onSwipe) {
+      const ref = useRef(null);
+      useEffect(() => {
+        const el = ref.current; if (!el) return;
+        let startX = 0, startY = 0; const threshold = 28;
+        const touchStart = (e) => { const t = e.touches[0]; startX = t.clientX; startY = t.clientY; };
+        const touchEnd   = (e) => {
+          if (!startX && !startY) return;
+          const t = e.changedTouches[0]; const dx = t.clientX - startX; const dy = t.clientY - startY;
+          if (Math.abs(dx) > Math.abs(dy)) { if (Math.abs(dx) > threshold) onSwipe(dx > 0 ? "right" : "left"); }
+          else { if (Math.abs(dy) > threshold) onSwipe(dy > 0 ? "down" : "up"); }
+          startX = 0; startY = 0;
+        };
+        el.addEventListener("touchstart", touchStart, { passive: true });
+        el.addEventListener("touchend", touchEnd, { passive: true });
+        return () => { el.removeEventListener("touchstart", touchStart); el.removeEventListener("touchend", touchEnd); };
+      }, [onSwipe]);
+      return ref;
+    }
+
+    // ===== Tiempo & ranking =====
+    const formatTime = (sec) => {
+      const s = Math.max(0, Math.floor(sec));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return m + ":" + String(r).padStart(2, "0");
+    };
+    const validateEmail = (email) => {
+      if (!email) return false;
+      const parts = String(email).trim().toLowerCase().split("@");
+      if (parts.length !== 2) return false;
+      const [local, domain] = parts;
+      return !!local && domain === "harknessinstitute.com";
+    };
+    function upsertLeaderboard(saved, row) {
+      const next = [...saved, row]
+        .sort((a,b) => (b.score - a.score) || (a.timeSec - b.timeSec) || (a.at - b.at))
+        .slice(0, 100);
+      const pos = next.findIndex(r => r.at === row.at) + 1;
+      return { next, pos };
+    }
+
+    function LeaderboardPanel({ leaderboard, highlightAt, onClear }) {
+      return (
+        React.createElement("div", { className: "mt-6" },
+          React.createElement(UICard, { className: "bg-slate-800 border-slate-700" },
+            React.createElement(UICardContent, { className: "p-4" },
+              React.createElement("div", { className: "flex items-center justify-between" },
+                React.createElement("div", { className: "text-xs text-slate-400" }, "Tabla de líderes (local)"),
+                React.createElement(UIButton, { variant: "secondary", className: "px-2 py-1 text-xs", onClick: onClear }, "Limpiar"),
+              ),
+              React.createElement("div", { className: "mt-2 text-sm" },
+                leaderboard.length === 0
+                  ? React.createElement("div", { className: "text-slate-400" }, "Aún no hay puntajes guardados.")
+                  : React.createElement("ol", { className: "space-y-1" },
+                      leaderboard.slice(0,10).map((row, i) => (
+                        React.createElement("li", { key: row.at, className: "flex items-center justify-between rounded-lg px-3 py-2 " + (highlightAt === row.at ? "bg-emerald-500/20 border border-emerald-500/40" : "bg-slate-900/50")},
+                          React.createElement("span", { className: "text-slate-200" }, `${i+1}. ${row.name} `, React.createElement("span",{className:"text-slate-400"}, `(${row.email.replace(/@.*/, '@…')})`)),
+                          React.createElement("span", { className: "font-bold" }, row.score, " • ", formatTime(row.timeSec))
+                        )
+                      ))
+                    )
+              )
+            )
+          )
+        )
+      );
+    }
+
+    function RegistrationModal({ onSubmit }) {
+      const [name, setName] = useState("");
+      const [email, setEmail] = useState("");
+      const [err, setErr] = useState("");
+      const handle = () => {
+        if (!validateEmail(email)) { setErr("Usa tu correo @harknessinstitute.com"); return; }
+        onSubmit({ name: name || "Jugador", email: email.trim() });
+      };
+      return (
+        React.createElement("div", { className: "fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4" },
+          React.createElement("div", { className: "w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl p-5 text-slate-100" },
+            React.createElement("h2", { className: "text-xl font-extrabold" }, "Regístrate para jugar"),
+            React.createElement("p", { className: "text-slate-300 text-sm mt-1" }, "Solo correos ", React.createElement("span", { className: "font-semibold" }, "@harknessinstitute.com"), "."),
+            React.createElement("div", { className: "mt-4 space-y-3" },
+              React.createElement("div", null,
+                React.createElement("label", { className: "text-xs text-slate-400" }, "Nombre para la tabla de líderes"),
+                React.createElement("input", { value: name, onChange: e=>setName(e.target.value), placeholder: "Tu nombre", className: "w-full mt-1 px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500" })
+              ),
+              React.createElement("div", null,
+                React.createElement("label", { className: "text-xs text-slate-400" }, "Correo institucional"),
+                React.createElement("input", { value: email, onChange: e=>setEmail(e.target.value), placeholder: "tunombre@harknessinstitute.com", className: "w-full mt-1 px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500" })
+              ),
+              err && React.createElement("div", { className: "text-rose-400 text-sm" }, err),
+              React.createElement("div", { className: "flex gap-2 mt-2" },
+                React.createElement(UIButton, { onClick: handle }, "Entrar"),
+                React.createElement(UIButton, { variant: "secondary", onClick:()=>setEmail(email+" ") }, "¿Problemas? Verifica el dominio")
+              )
+            )
+          )
+        )
+      );
+    }
+
+    function FeaturedPanel() {
+      const [idx, setIdx] = useState(0);
+      useEffect(() => { const t = setInterval(() => setIdx(i => (i + 1) % PROPOSALS.length), 4000); return () => clearInterval(t); }, []);
+      return (
+        React.createElement("div", { className: "mt-6" },
+          React.createElement(UICard, { className: "bg-slate-800 border-slate-700" },
+            React.createElement(UICardContent, { className: "p-4" },
+              React.createElement("div", { className: "text-xs text-slate-400 mb-1" }, "Propuesta destacada"),
+              React.createElement("div", { className: "text-slate-100" }, PROPOSALS[idx])
+            )
+          )
+        )
+      );
+    }
+
+    function CampaignMergeGame() {
+      const [grid, setGrid] = useState(() => { const g = emptyGrid(); for (let i = 0; i < INITIAL_TILES; i++) addRandomTile(g); return g; });
+      const [score, setScore] = useState(0);
+      const [history, setHistory] = useState([]);
+      const [won, setWon] = useState(false);
+      const [lost, setLost] = useState(false);
+
+      const [registered, setRegistered] = useState(false);
+      const [playerName, setPlayerName] = useState("Jugador");
+      const [playerEmail, setPlayerEmail] = useState("");
+
+      const [startTime, setStartTime] = useState(null);
+      const [elapsedSec, setElapsedSec] = useState(0);
+
+      const [leaderboard, setLeaderboard] = useState([]);
+      const [lastSavedAt, setLastSavedAt] = useState(null);
+      const [lastPosition, setLastPosition] = useState(null);
+      const [savedThisRun, setSavedThisRun] = useState(false);
+
+      const maxLevel = useMemo(() => { let m = 1; grid.forEach(row => row.forEach(cell => (m = Math.max(m, cell?.level ?? 1)))); return m; }, [grid]);
+      const momentum = useMemo(() => Math.round(((maxLevel - 1) / (WIN_LEVEL - 1)) * 100), [maxLevel]);
+
+      useEffect(() => {
+        try {
+          const savedPlayer = JSON.parse(localStorage.getItem("campaign-merge-player") || "null");
+          if (savedPlayer && validateEmail(savedPlayer.email)) {
+            setPlayerName(savedPlayer.name || "Jugador");
+            setPlayerEmail(savedPlayer.email);
+            setRegistered(true);
+          }
+        } catch {}
+        try {
+          const saved = JSON.parse(localStorage.getItem("campaign-merge-leaderboard") || "[]");
+          setLeaderboard(saved);
+        } catch {}
+      }, []);
+
+      useEffect(() => {
+        const id = setInterval(() => {
+          if (startTime && !(won || lost)) setElapsedSec((Date.now() - startTime) / 1000);
+        }, 250);
+        return () => clearInterval(id);
+      }, [startTime, won, lost]);
+
+      useEffect(() => {
+        if (!won) {
+          outer: for (let r = 0; r < GRID_SIZE; r++) for (let c = 0; c < GRID_SIZE; c++) if (grid[r][c]?.level >= WIN_LEVEL) { setWon(true); break outer; }
+        }
+        if (!canMove(grid)) setLost(true); else setLost(false);
+      }, [grid, won]);
+
+      useEffect(() => {
+        if ((won || lost) && registered && !savedThisRun) {
+          const { pos, at } = saveScoreInternal();
+          setLastPosition(pos);
+          setLastSavedAt(at);
+          setSavedThisRun(true);
+        }
+      }, [won, lost, registered, savedThisRun]);
+
+      const saveScoreInternal = () => {
+        try {
+          const timeSec = startTime ? Math.round((Date.now() - startTime) / 1000) : Math.round(elapsedSec);
+          const row = { name: playerName || "Jugador", email: playerEmail, score, timeSec, at: Date.now() };
+          const saved = JSON.parse(localStorage.getItem("campaign-merge-leaderboard") || "[]");
+          const { next, pos } = upsertLeaderboard(saved, row);
+          localStorage.setItem("campaign-merge-leaderboard", JSON.stringify(next));
+          setLeaderboard(next);
+          return { pos, at: row.at };
+        } catch { return { pos: null, at: null }; }
+      };
+
+      const clearLeaderboard = () => { localStorage.removeItem("campaign-merge-leaderboard"); setLeaderboard([]); };
+
+      const performMove = (dir) => {
+        let res;
+        if (dir === "left") res = moveLeft(grid);
+        else if (dir === "right") res = moveRight(grid);
+        else if (dir === "up") res = moveUp(grid);
+        else if (dir === "down") res = moveDown(grid);
+        else return;
+        if (!res.moved) return;
+        if (!startTime) setStartTime(Date.now());
+        setHistory(h => [{ grid: cloneGrid(grid), score }, ...h].slice(0, 20));
+        const g2 = cloneGrid(res.newGrid);
+        addRandomTile(g2);
+        const extraSpawnChance = Math.min(0.25, score / 2000);
+        if (Math.random() < extraSpawnChance) addRandomTile(g2);
+        setGrid(g2);
+        setScore(s => s + res.gained);
+      };
+
+      useEffect(() => {
+        const handler = (e) => {
+          const k = e.key.toLowerCase();
+          if (["arrowleft", "a"].includes(k)) performMove("left");
+          if (["arrowright", "d"].includes(k)) performMove("right");
+          if (["arrowup", "w"].includes(k)) performMove("up");
+          if (["arrowdown", "s"].includes(k)) performMove("down");
+        };
+        window.addEventListener("keydown", handler);
+        return () => window.removeEventListener("keydown", handler);
+      }, [grid, score, startTime]);
+
+      const swipeRef = useSwipe(performMove);
+
+      const newGame = () => {
+        const g = emptyGrid();
+        for (let i = 0; i < INITIAL_TILES; i++) addRandomTile(g);
+        setGrid(g);
+        setScore(0);
+        setHistory([]);
+        setWon(false);
+        setLost(false);
+        setStartTime(null);
+        setElapsedSec(0);
+        setSavedThisRun(false);
+      };
+      const undo = () => { if (!history.length) return; const prev = history[0]; setGrid(cloneGrid(prev.grid)); setScore(prev.score); setHistory(h => h.slice(1)); setLost(false); };
+
+      const onRegister = ({ name, email }) => {
+        localStorage.setItem("campaign-merge-player", JSON.stringify({ name, email }));
+        setPlayerName(name); setPlayerEmail(email); setRegistered(true);
+      };
+
+      return (
+        React.createElement("div", { className: "min-h-screen w-full flex items-center justify-center bg-gradient-to-b from-slate-900 via-slate-900 to-slate-800 text-slate-100 p-4" },
+          !registered && React.createElement(RegistrationModal, { onSubmit: onRegister }),
+          React.createElement("div", { className: "w-full max-w-3xl", ref: swipeRef },
+            // Header (sin botón de apoyo)
+            React.createElement("div", { className: "flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 mb-4" },
+              React.createElement("div", null,
+                React.createElement("h1", { className: "text-3xl sm:text-4xl font-extrabold tracking-tight" }, "Campaign Merge"),
+                React.createElement("div", { className: "text-slate-400 text-sm mt-0.5" },
+                  "Planilla: ",
+                  React.createElement("span", { className: "font-semibold" }, "Erick Ortega Castro"),
+                  " • ",
+                  React.createElement("span", { className: "font-semibold" }, "Carlos Gael Ibarra Cruz")
+                ),
+                React.createElement("p", { className: "text-slate-300 mt-1" },
+                  "Funde ", React.createElement("span", { className: "font-semibold" }, "ideas"),
+                  " en ", React.createElement("span", { className: "font-semibold" }, "propuestas"),
+                  ", crea ", React.createElement("span", { className: "font-semibold" }, "eventos"),
+                  ", arma ", React.createElement("span", { className: "font-semibold" }, "equipo"),
+                  ", lanza un ", React.createElement("span", { className: "font-semibold" }, "programa"),
+                  ", conviértelo en ", React.createElement("span", { className: "font-semibold" }, "políticas"),
+                  ", impulsa ", React.createElement("span", { className: "font-semibold" }, "proyectos emblema"),
+                  ", alcanza el ", React.createElement("span", { className: "font-semibold" }, "mandato"),
+                  " y llega a ", React.createElement("span", { className: "font-semibold" }, "Presidente 🗳️"),
+                  ". Dificultad: ", React.createElement("span", { className: "font-semibold" }, "ALTA"), "."
+                )
+              ),
+              React.createElement("div", { className: "flex items-center gap-2" },
+                React.createElement(UICard, { className: "bg-slate-800 border-slate-700" },
+                  React.createElement(UICardContent, { className: "p-3" },
+                    React.createElement("div", { className: "text-xs text-slate-400" }, "Puntaje"),
+                    React.createElement("div", { className: "text-xl font-bold" }, score)
+                  )
+                ),
+                React.createElement(UICard, { className: "bg-slate-800 border-slate-700" },
+                  React.createElement(UICardContent, { className: "p-3" },
+                    React.createElement("div", { className: "text-xs text-slate-400" }, "Tiempo"),
+                    React.createElement("div", { className: "text-xl font-bold" }, formatTime(elapsedSec))
+                  )
+                )
+              )
+            ),
+            // Momentum
+            React.createElement("div", { className: "mb-4" },
+              React.createElement("div", { className: "flex items-center justify-between mb-1" },
+                React.createElement("span", { className: "text-sm text-slate-300" }, "Momentum de campaña"),
+                React.createElement("span", { className: "text-sm text-slate-300" }, momentum + "%")
+              ),
+              React.createElement("div", { className: "h-3 w-full rounded-full bg-slate-700 overflow-hidden" },
+                React.createElement("div", {
+                  className: "h-full bar bg-gradient-to-r from-emerald-400 via-sky-400 to-violet-500",
+                  style: { width: momentum + "%" }
+                })
+              ),
+              React.createElement("div", { className: "text-xs text-slate-400 mt-1" }, "Máximo nivel alcanzado: ",
+                React.createElement("span", { className: "font-semibold" }, LEVEL_META[maxLevel]?.name), " ", LEVEL_META[maxLevel]?.emoji)
+            ),
+            // Controls
+            React.createElement("div", { className: "flex items-center gap-2 mb-4" },
+              React.createElement(UIButton, { onClick: newGame }, React.createElement(RotateIcon, { className: "mr-2 inline h-4 w-4" }), "Nuevo juego"),
+              React.createElement(UIButton, { variant: "secondary", onClick: undo }, React.createElement(UndoIcon, { className: "mr-2 inline h-4 w-4" }), "Deshacer"),
+              React.createElement("div", { className: "text-xs text-slate-300/80 ml-auto" }, "Objetivo: llegar a ", React.createElement("span", { className: "font-semibold" }, "Presidente"), " (nivel ", WIN_LEVEL, ").")
+            ),
+            // Board
+            React.createElement("div", { className: "relative" },
+              React.createElement("div", { className: "grid grid-cols-4 gap-2 bg-slate-800 p-2 rounded-2xl border border-slate-700 shadow-xl" },
+                Array.from({ length: GRID_SIZE * GRID_SIZE }).map((_, i) => React.createElement("div", { key: "ghost-" + i, className: "aspect-square rounded-xl bg-slate-900/60" })),
+                React.createElement("div", { className: "absolute inset-2 grid grid-cols-4 gap-2" },
+                  grid.map((row, r) => row.map((cell, c) => {
+                    if (!cell) return null;
+                    const meta = LEVEL_META[cell.level];
+                    const snippets = LEVEL_SNIPPETS[cell.level] || [];
+                    const subtitle = snippets.length ? snippets[(cell.id + r + c) % snippets.length] : null;
+                    const isEmblem = cell.level === 7;
+                    return React.createElement("div", {
+                      key: cell.id,
+                      className: "rounded-xl flex items-center justify-center font-bold text-center p-2 " + TILE_STYLES[cell.level] + " shadow-inner tile-in",
+                      style: { gridColumnStart: c + 1, gridRowStart: r + 1 }
+                    },
+                      React.createElement("div", { className: "flex flex-col items-center leading-tight" },
+                        React.createElement("div", { className: "text-2xl" }, meta.emoji),
+                        React.createElement("div", { className: "text-xs sm:text-sm mt-1" }, meta.name),
+                        subtitle && React.createElement("div", { className: "text-[10px] sm:text-xs opacity-90" }, subtitle),
+                        isEmblem && React.createElement("div", { className: "mt-1 flex gap-1" },
+                          React.createElement("span", { className: "px-2 py-0.5 rounded-full text-[10px] bg-white/20" }, "FIL 2025"),
+                          React.createElement("span", { className: "px-2 py-0.5 rounded-full text-[10px] bg-white/20" }, "FIBA Canchas"),
+                        )
+                      )
+                    );
+                  }))
+                )
+              ),
+              (won || lost) && React.createElement("div", { className: "absolute inset-0 bg-slate-900/70 backdrop-blur-sm rounded-2xl flex items-center justify-center" },
+                React.createElement("div", { className: "text-center px-6 py-8 bg-slate-800/80 rounded-2xl border border-slate-700 max-w-xl w-full" },
+                  React.createElement("div", { className: "flex items-center justify-center mb-3" },
+                    React.createElement("div", { className: "p-3 rounded-full bg-violet-500/20" },
+                      React.createElement(TrophyIcon, { className: "h-7 w-7 text-violet-300" })
+                    )
+                  ),
+                  React.createElement("h2", { className: "text-2xl font-extrabold mb-1" }, won ? "¡Eres Presidente!" : "Sin más movimientos"),
+                  React.createElement("p", { className: "text-slate-300 mb-4" },
+                    (won ? "Llegaste al nivel PRESIDENTE." : "No quedan movimientos disponibles."),
+                    " Tu marca: ",
+                    React.createElement("span", { className: "font-semibold" }, score),
+                    " puntos en ",
+                    React.createElement("span", { className: "font-semibold" }, formatTime(startTime ? (Date.now() - startTime) / 1000 : elapsedSec)),
+                    "."
+                  ),
+                  // Tabla
+                  React.createElement("div", { className: "text-left" },
+                    React.createElement("div", { className: "text-xs text-slate-400 mb-1" }, "Top 10 (score ↓, tiempo ↑)"),
+                    React.createElement("div", { className: "overflow-hidden rounded-xl border border-slate-700" },
+                      React.createElement("table", { className: "w-full text-sm" },
+                        React.createElement("thead", { className: "bg-slate-900/60 text-slate-300" },
+                          React.createElement("tr", null,
+                            React.createElement("th", { className: "text-left px-3 py-2" }, "#"),
+                            React.createElement("th", { className: "text-left px-3 py-2" }, "Nombre"),
+                            React.createElement("th", { className: "text-right px-3 py-2" }, "Puntaje"),
+                            React.createElement("th", { className: "text-right px-3 py-2" }, "Tiempo"),
+                          )
+                        ),
+                        React.createElement("tbody", null,
+                          leaderboard.slice(0,10).map((row, i) => (
+                            React.createElement("tr", { key: row.at, className: (lastSavedAt === row.at ? "bg-emerald-500/10" : "bg-slate-900/30") + " border-t border-slate-800" },
+                              React.createElement("td", { className: "px-3 py-2" }, i+1),
+                              React.createElement("td", { className: "px-3 py-2" }, row.name, " ", React.createElement("span", { className: "text-slate-400" }, "(" + row.email.replace(/@.*/, '@…') + ")")),
+                              React.createElement("td", { className: "px-3 py-2 text-right font-bold" }, row.score),
+                              React.createElement("td", { className: "px-3 py-2 text-right" }, formatTime(row.timeSec)),
+                            )
+                          ))
+                        )
+                      )
+                    ),
+                    lastPosition && React.createElement("div", { className: "mt-2 text-slate-300" },
+                      "Tu posición: ", React.createElement("span", { className: "font-semibold" }, lastPosition), " de ", React.createElement("span", { className: "font-semibold" }, leaderboard.length), "."
+                    )
+                  ),
+                  React.createElement("div", { className: "grid grid-cols-1 sm:grid-cols-3 gap-2 mt-4" },
+                    React.createElement(UIButton, { onClick: newGame, className: "sm:col-span-2" },
+                      React.createElement(RotateIcon, { className: "mr-2 inline h-4 w-4" }), "Nuevo juego"
+                    ),
+                    history.length > 0 && React.createElement(UIButton, { variant: "secondary", onClick: undo },
+                      React.createElement(UndoIcon, { className: "mr-2 inline h-4 w-4" }), "Deshacer"
+                    )
+                  )
+                )
+              )
+            ),
+            // Instrucciones & registro
+            React.createElement("div", { className: "mt-6 text-sm text-slate-300/90 leading-relaxed" },
+              React.createElement("p", { className: "mb-2" },
+                React.createElement("span", { className: "font-semibold" }, "Cómo jugar:"),
+                " Usa ",
+                React.createElement("kbd", { className: "px-1.5 py-0.5 bg-slate-700 rounded" }, "←"),
+                " ",
+                React.createElement("kbd", { className: "px-1.5 py-0.5 bg-slate-700 rounded" }, "→"),
+                " ",
+                React.createElement("kbd", { className: "px-1.5 py-0.5 bg-slate-700 rounded" }, "↑"),
+                " ",
+                React.createElement("kbd", { className: "px-1.5 py-0.5 bg-slate-700 rounded" }, "↓"),
+                " o WASD (en móvil, desliza). Las fichas iguales se fusionan subiendo de nivel. Cada fusión suma puntos y aumenta el momentum de campaña. Llega a ",
+                React.createElement("span", { className: "font-semibold" }, "Presidente 🗳️"),
+                " para ganar."
+              ),
+              React.createElement("div", { className: "mt-3 flex flex-col sm:flex-row gap-2 items-stretch" },
+                React.createElement("div", { className: "flex-1" },
+                  React.createElement("label", { className: "text-xs text-slate-400" }, "Nombre (registrado)"),
+                  React.createElement("input", { value: playerName, onChange: e => setPlayerName(e.target.value), placeholder: "Jugador", className: "w-full mt-1 px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 focus:outline-none focus:ring-2 focus:ring-emerald-500" })
+                ),
+                React.createElement("div", { className: "flex-1" },
+                  React.createElement("label", { className: "text-xs text-slate-400" }, "Correo (registrado)"),
+                  React.createElement("input", { value: playerEmail, readOnly: true, className: "w-full mt-1 px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 opacity-70" })
+                )
+              )
+            ),
+            React.createElement(FeaturedPanel, null),
+            React.createElement(LeaderboardPanel, { leaderboard, highlightAt: lastSavedAt, onClear: clearLeaderboard })
+          )
+        )
+      );
+    }
+
+    // Render
+    ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(CampaignMergeGame));
+  </script>
+</body>
+</html>
